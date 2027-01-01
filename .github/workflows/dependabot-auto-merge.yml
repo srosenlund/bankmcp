@@ -1,0 +1,51 @@
+# Auto-merge patch/minor Dependabot PRs once required checks are green.
+# Major bumps stay open for a human. Merge is a squash, and production
+# deploys from main through the normal deploy workflow.
+#
+# Auto-merge is enabled through the GraphQL API with curl + python3 because
+# the fleet runner has no gh CLI.
+name: dependabot auto-merge
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Read update type
+        id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      - name: Enable auto-merge for patch and minor
+        if: steps.meta.outputs.update-type != 'version-update:semver-major'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NODE_ID: ${{ github.event.pull_request.node_id }}
+          API: ${{ github.api_url }}
+        run: |
+          set -euo pipefail
+          [ -n "$PR_NODE_ID" ] || { echo "::error::no node_id for $PR_URL"; exit 1; }
+          payload=$(python3 -c 'import json, os; print(json.dumps({
+            "query": "mutation($id:ID!){enablePullRequestAutoMerge(input:{pullRequestId:$id, mergeMethod:SQUASH}){pullRequest{url}}}",
+            "variables": {"id": os.environ["PR_NODE_ID"]},
+          }))')
+          response=$(curl --fail-with-body -sS -X POST             -H "Authorization: Bearer $GH_TOKEN"             -H "Accept: application/vnd.github+json"             -H "Content-Type: application/json"             "$API/graphql"             -d "$payload") || { echo "::error::auto-merge request for $PR_URL failed: $response"; exit 1; }
+          printf '%s' "$response" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          errors = data.get("errors") or []
+          if errors:
+              print("::error::auto-merge failed: " + "; ".join(e.get("message", str(e)) for e in errors))
+              sys.exit(1)
+          print("auto-merge (squash) enabled for " + data["data"]["enablePullRequestAutoMerge"]["pullRequest"]["url"])
+          '
